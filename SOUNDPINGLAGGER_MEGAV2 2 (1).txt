@@ -1,0 +1,2003 @@
+--[[
+    SOUNDPINGLAGGER  (ScreenGui + UI + LOW/MED/HIGH + MEGA V2 full)
+    MEGA V2: power/delay/keybind/auto brainrot + save config + payload 186 + anti-stack
+    No auto-start. User must press ACTIVATE or have a brainrot (WalkSpeed < 25).
+    2026-10-29
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- АНТИ-СТАК при повторном запуске
+if type(_G.__SoundPingStop) == "function" then
+    pcall(_G.__SoundPingStop)
+end
+do
+    local old = PlayerGui:FindFirstChild("SOUNDPINGLAGGER")
+    if old then old:Destroy() end
+end
+
+local G = {}
+
+-- ===================== FPS BOOST VISUAL ONLY =====================
+local FPSBoost = {
+    set = function(on) end,
+    isActive = function() return false end,
+}
+
+-- ===================== ULTRA ANTI LAG LOGIC =====================
+local UltraAntiLag = (function()
+    local _alEnabled   = false
+    local _alConns     = {}
+    local _alCleaned   = {}
+
+    local _alFlags = {
+        ["DFIntTaskSchedulerTargetFps"]     = 999,
+        ["DFIntTaskSchedulerTargetFpsMax"]  = 999,
+        ["FFlagDebugGraphicsPreferVulkan"]  = true,
+        ["FFlagDisablePostFx"]              = true,
+        ["FIntRenderShadowIntensity"]       = 0,
+        ["DFIntParticleMaxCount"]           = 0,
+        ["DFIntGlobalPointLightMaxCount"]   = 0,
+    }
+
+    local function cleanChar(char)
+        if not char or _alCleaned[char] then return end
+        pcall(function()
+            for _, child in ipairs(char:GetChildren()) do
+                if child:IsA("Accessory") or child:IsA("Hat") or child:IsA("Shirt")
+                or child:IsA("Pants") or child:IsA("ShirtGraphic") or child:IsA("BodyColors")
+                or child:IsA("CharacterMesh") then
+                    child:Destroy()
+                end
+            end
+            for _, d in ipairs(char:GetDescendants()) do
+                pcall(function()
+                    if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+                    or d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight")
+                    or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+                        d:Destroy()
+                    elseif d:IsA("BasePart") then
+                        d.CastShadow = false
+                        d.Material = Enum.Material.Plastic
+                        d.Reflectance = 0
+                    end
+                end)
+            end
+        end)
+        _alCleaned[char] = true
+    end
+
+    local function cleanBackpack(player)
+        pcall(function()
+            local bp = player:FindFirstChild("Backpack")
+            if not bp then return end
+            for _, tool in ipairs(bp:GetChildren()) do
+                if tool:IsA("Tool") then
+                    for _, d in ipairs(tool:GetDescendants()) do
+                        pcall(function()
+                            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+                            or d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight")
+                            or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+                                d:Destroy()
+                            end
+                        end)
+                    end
+                end
+            end
+        end)
+    end
+
+    local function enableAntiLag()
+        if _alEnabled then return end
+        _alEnabled = true
+        _alCleaned = {}
+        pcall(function()
+            for flag, val in pairs(_alFlags) do
+                pcall(function() setfflag(flag, tostring(val)) end)
+            end
+        end)
+        pcall(function()
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        end)
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.Brightness = 3
+            Lighting.FogEnd = 9e9
+            for _, e in ipairs(Lighting:GetChildren()) do
+                if e:IsA("PostEffect") or e:IsA("Atmosphere") then
+                    pcall(function() e:Destroy() end)
+                end
+            end
+        end)
+        pcall(function() setfpscap(999) end)
+        for _, p in ipairs(Players:GetPlayers()) do
+            cleanChar(p.Character)
+            cleanBackpack(p)
+        end
+        table.insert(_alConns, Players.PlayerAdded:Connect(function(p)
+            p.CharacterAdded:Connect(function(c)
+                task.wait(0.5)
+                cleanChar(c)
+                cleanBackpack(p)
+            end)
+        end))
+    end
+
+    local function disableAntiLag()
+        if not _alEnabled then return end
+        _alEnabled = false
+        for _, c in ipairs(_alConns) do pcall(function() c:Disconnect() end) end
+        _alConns = {}
+        _alCleaned = {}
+    end
+
+    return {
+        enable = enableAntiLag,
+        disable = disableAntiLag,
+        toggle = function()
+            if _alEnabled then disableAntiLag() else enableAntiLag() end
+            return _alEnabled
+        end,
+        isActive = function() return _alEnabled end,
+    }
+end)()
+
+-- ===================== SHARED REMOTE FINDER =====================
+local function findRemote()
+    local rrs = game:FindFirstChild("RobloxReplicatedStorage")
+    if not rrs then return nil end
+    for _, name in ipairs({"SetPlayerBlockList","UpdatePlayerBlockList","SetBlockList","UpdateBlockList"}) do
+        local r = rrs:FindFirstChild(name)
+        if r and r:IsA("RemoteEvent") then return r end
+    end
+    for _, c in ipairs(rrs:GetChildren()) do
+        if c:IsA("RemoteEvent") and c.Name:find("Block") then return c end
+    end
+    return nil
+end
+
+-- ===================== LOGIC FACTORY (LOW/MED/HIGH) =====================
+local function createLogic(POWER, INTERVAL)
+    local remote = nil
+    local loopTask = nil
+    local active = false
+    local autoBrainrot = true
+
+    remote = findRemote()
+
+    local function buildPayload(power)
+        local main, nested = {}, {{}}
+        local current = nested[1]
+        for _ = 1, 186 do
+            local n = {}; table.insert(current, n); current = n
+        end
+        local maxRep = math.min(math.floor(power / 188), 10000)
+        for _ = 1, maxRep do table.insert(main, nested) end
+        return main
+    end
+
+    local lagGen = 0
+
+    local function setLag(s)
+        if loopTask then pcall(task.cancel, loopTask); loopTask = nil end
+        lagGen = lagGen + 1
+        local myGen = lagGen
+        active = s
+        if not active then return end
+        if not remote or not remote.Parent then
+            remote = findRemote()
+            if not remote then active = false return end
+        end
+        local payload = buildPayload(POWER)
+        loopTask = task.spawn(function()
+            local currentDelay = INTERVAL
+            while active and myGen == lagGen do
+                if not remote or not remote.Parent then
+                    remote = findRemote()
+                    if not remote then task.wait(0.5) continue end
+                end
+                local ok = pcall(function() remote:FireServer(payload) end)
+                if not ok then
+                    currentDelay = math.min(currentDelay * 1.5, 0.5)
+                else
+                    currentDelay = math.max(currentDelay * 0.995, 0.05)
+                end
+                task.wait(currentDelay)
+            end
+        end)
+    end
+
+    return {
+        setLag = setLag,
+        isActive = function() return active end,
+        setAuto = function(v) autoBrainrot = v end,
+        getAuto = function() return autoBrainrot end,
+    }
+end
+
+-- ===================== MEGA V2 FULL LOGIC =====================
+local MegaV2 = (function()
+    local MEGA_CFG_FILE = "SpeexPingLagger_Config.json"
+    local DEFAULT_CFG = { power = 100000, delay = 0.125, keybind = "F", autoBrainrot = true }
+
+    local cfg = {
+        power = DEFAULT_CFG.power,
+        delay = DEFAULT_CFG.delay,
+        keybind = DEFAULT_CFG.keybind,
+        autoBrainrot = DEFAULT_CFG.autoBrainrot,
+    }
+
+    local function saveCfg()
+        local ok, encoded = pcall(function() return HttpService:JSONEncode(cfg) end)
+        if ok and encoded and writefile then
+            pcall(writefile, MEGA_CFG_FILE, encoded)
+        end
+    end
+
+    local function loadCfg()
+        if not (isfile and readfile and isfile(MEGA_CFG_FILE)) then return end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(MEGA_CFG_FILE)) end)
+        if not ok or type(data) ~= "table" then return end
+        cfg.power = tonumber(data.power) or DEFAULT_CFG.power
+        cfg.delay = tonumber(data.delay) or DEFAULT_CFG.delay
+        cfg.keybind = type(data.keybind) == "string" and data.keybind or DEFAULT_CFG.keybind
+        cfg.autoBrainrot = type(data.autoBrainrot) == "boolean" and data.autoBrainrot or DEFAULT_CFG.autoBrainrot
+    end
+    loadCfg()
+
+    local function buildPayloadMega(power)
+        local main = {}
+        local nested = {{}}
+        local current = nested[1]
+        for _ = 1, 186 do
+            local n = {}
+            table.insert(current, n)
+            current = n
+        end
+        local maxRep = math.min(math.floor(power / 188), 10000)
+        for _ = 1, maxRep do
+            table.insert(main, nested)
+        end
+        return main
+    end
+
+    local remote = findRemote()
+    local active = false
+    local lagGen = 0
+    local loopTask = nil
+
+    local function setLag(s)
+        if loopTask then pcall(task.cancel, loopTask); loopTask = nil end
+        lagGen = lagGen + 1
+        local myGen = lagGen
+        active = s
+        if not active then return end
+
+        loopTask = task.spawn(function()
+            while active and myGen == lagGen do
+                if not remote or not remote.Parent then
+                    remote = findRemote()
+                    if not remote then
+                        task.wait(0.5)
+                        continue
+                    end
+                end
+                local power = cfg.power
+                local delay = cfg.delay
+                local payload = buildPayloadMega(power)
+                local ok = pcall(function() remote:FireServer(payload) end)
+                if not ok then
+                    delay = math.min(delay * 1.5, 0.5)
+                end
+                task.wait(math.max(delay, 0.01))
+            end
+        end)
+    end
+
+    return {
+        setLag = setLag,
+        isActive = function() return active end,
+        getCfg = function() return cfg end,
+        setPower = function(v)
+            local n = tonumber(v)
+            if n and n >= 1 then
+                cfg.power = math.floor(n)
+                saveCfg()
+            end
+            return cfg.power
+        end,
+        setDelay = function(v)
+            local n = tonumber(v)
+            if n and n >= 0.01 then
+                cfg.delay = n
+                saveCfg()
+            end
+            return cfg.delay
+        end,
+        setKeybind = function(name)
+            if type(name) == "string" and name ~= "" then
+                cfg.keybind = name:upper()
+                saveCfg()
+            end
+            return cfg.keybind
+        end,
+        setAuto = function(v)
+            cfg.autoBrainrot = not not v
+            saveCfg()
+            return cfg.autoBrainrot
+        end,
+        getAuto = function() return cfg.autoBrainrot end,
+        saveCfg = saveCfg,
+        loadCfg = loadCfg,
+    }
+end)()
+
+-- ===================== 4 LOGICS =====================
+local LowLogic  = createLogic(78000,  0.11)
+local MedLogic  = createLogic(100000, 0.08)
+local HighLogic = createLogic(150000, 0.125)
+-- MegaV2 already created above
+
+-- ===================== UI =====================
+G.SOUNDPINGLAGGER = Instance.new("ScreenGui")
+G.SOUNDPINGLAGGER.Name = "SOUNDPINGLAGGER"
+G.SOUNDPINGLAGGER.ResetOnSpawn = false
+G.SOUNDPINGLAGGER.DisplayOrder = 15
+G.SOUNDPINGLAGGER.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+G.SOUNDPINGLAGGER.IgnoreGuiInset = true
+
+G.Main = Instance.new("CanvasGroup")
+G.Main.Name = "Main"
+G.Main.Active = true
+G.Main.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Main.BorderSizePixel = 0
+G.Main.Position = UDim2.new(0, 248, 0, 107)
+G.Main.Size = UDim2.new(0, 220, 0, 155)
+G.Main.Parent = G.SOUNDPINGLAGGER
+
+G.UICorner = Instance.new("UICorner")
+G.UICorner.CornerRadius = UDim.new(0, 10)
+G.UICorner.Parent = G.Main
+
+G.SoundPurpleMovingOutline = Instance.new("UIStroke")
+G.SoundPurpleMovingOutline.Name = "SoundPurpleMovingOutline"
+G.SoundPurpleMovingOutline.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.SoundPurpleMovingOutline.Color = Color3.fromRGB(248, 244, 246)
+G.SoundPurpleMovingOutline.Thickness = 0.75
+G.SoundPurpleMovingOutline.Parent = G.Main
+
+G.UIGradient = Instance.new("UIGradient")
+G.UIGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(160, 32, 240)),
+    ColorSequenceKeypoint.new(0.125, Color3.fromRGB(160, 32, 240)),
+    ColorSequenceKeypoint.new(0.1875, Color3.fromRGB(60, 0, 90)),
+    ColorSequenceKeypoint.new(0.25, Color3.fromRGB(0, 0, 0)),
+    ColorSequenceKeypoint.new(0.375, Color3.fromRGB(0, 0, 0)),
+    ColorSequenceKeypoint.new(0.4375, Color3.fromRGB(60, 0, 90)),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(160, 32, 240)),
+    ColorSequenceKeypoint.new(0.625, Color3.fromRGB(160, 32, 240)),
+    ColorSequenceKeypoint.new(0.6875, Color3.fromRGB(60, 0, 90)),
+    ColorSequenceKeypoint.new(0.75, Color3.fromRGB(0, 0, 0)),
+    ColorSequenceKeypoint.new(0.875, Color3.fromRGB(0, 0, 0)),
+    ColorSequenceKeypoint.new(0.9375, Color3.fromRGB(60, 0, 90)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(160, 32, 240))
+})
+G.UIGradient.Rotation = 260
+G.UIGradient.Parent = G.SoundPurpleMovingOutline
+
+G.ImageLabel = Instance.new("ImageLabel")
+G.ImageLabel.BackgroundTransparency = 1
+G.ImageLabel.Size = UDim2.new(1, 0, 1, 0)
+G.ImageLabel.Image = "rbxassetid://76096977761467"
+G.ImageLabel.ImageTransparency = 0.2
+G.ImageLabel.ScaleType = Enum.ScaleType.Crop
+G.ImageLabel.Parent = G.Main
+
+G.UICorner_2 = Instance.new("UICorner")
+G.UICorner_2.CornerRadius = UDim.new(0, 10)
+G.UICorner_2.Parent = G.ImageLabel
+
+G.RoundedShade = Instance.new("Frame")
+G.RoundedShade.Name = "RoundedShade"
+G.RoundedShade.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.RoundedShade.BackgroundTransparency = 0.85
+G.RoundedShade.BorderSizePixel = 0
+G.RoundedShade.Size = UDim2.new(1, 0, 1, 0)
+G.RoundedShade.Parent = G.Main
+
+G.UICorner_3 = Instance.new("UICorner")
+G.UICorner_3.CornerRadius = UDim.new(0, 10)
+G.UICorner_3.Parent = G.RoundedShade
+
+G.SoundGUIScale = Instance.new("UIScale")
+G.SoundGUIScale.Name = "SoundGUIScale"
+G.SoundGUIScale.Parent = G.Main
+
+G.Frame = Instance.new("Frame")
+G.Frame.Active = true
+G.Frame.BackgroundTransparency = 1
+G.Frame.Size = UDim2.new(0, 130, 0, 28)
+G.Frame.Position = UDim2.new(0, 0, 0, 0)
+G.Frame.Parent = G.Main
+
+G.TextLabel = Instance.new("TextLabel")
+G.TextLabel.BackgroundTransparency = 1
+G.TextLabel.Position = UDim2.new(0, 10, 0, 2)
+G.TextLabel.Size = UDim2.new(0, 110, 0, 13)
+G.TextLabel.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Heavy, Enum.FontStyle.Normal)
+G.TextLabel.Text = "SOUND"
+G.TextLabel.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextLabel.TextSize = 11
+G.TextLabel.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel.Parent = G.Frame
+
+G.TextLabel_2 = Instance.new("TextLabel")
+G.TextLabel_2.BackgroundTransparency = 1
+G.TextLabel_2.Position = UDim2.new(0, 10, 0, 15)
+G.TextLabel_2.Size = UDim2.new(0, 110, 0, 10)
+G.TextLabel_2.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Heavy, Enum.FontStyle.Normal)
+G.TextLabel_2.Text = "PINGLAGGER"
+G.TextLabel_2.TextColor3 = Color3.fromRGB(160, 32, 240)
+G.TextLabel_2.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_2.Parent = G.Frame
+
+G.TextLabel_3 = Instance.new("TextLabel")
+G.TextLabel_3.Name = "StatusLabel"
+G.TextLabel_3.BackgroundTransparency = 1
+G.TextLabel_3.Position = UDim2.new(0, 130, 0, 7)
+G.TextLabel_3.Size = UDim2.new(0, 27, 0, 17)
+G.TextLabel_3.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_3.Text = "OFF"
+G.TextLabel_3.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_3.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_3.Parent = G.Frame
+
+G.TextButton = Instance.new("TextButton")
+G.TextButton.Name = "CFGButton"
+G.TextButton.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton.BackgroundTransparency = 0.12
+G.TextButton.BorderSizePixel = 0
+G.TextButton.Position = UDim2.new(0, 165, 0, 6)
+G.TextButton.Size = UDim2.new(0, 31, 0, 18)
+G.TextButton.AutoButtonColor = false
+G.TextButton.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton.Text = "CFG"
+G.TextButton.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton.TextSize = 9
+G.TextButton.Parent = G.Frame
+
+G.UICorner_4 = Instance.new("UICorner")
+G.UICorner_4.CornerRadius = UDim.new(0, 6)
+G.UICorner_4.Parent = G.TextButton
+
+G.UIStroke = Instance.new("UIStroke")
+G.UIStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke.Thickness = 1
+G.UIStroke.Parent = G.TextButton
+
+G.TextButton_2 = Instance.new("TextButton")
+G.TextButton_2.Name = "ActivateButton"
+G.TextButton_2.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.TextButton_2.BackgroundTransparency = 0.2
+G.TextButton_2.BorderSizePixel = 0
+G.TextButton_2.Position = UDim2.new(0, 10, 0, 35)
+G.TextButton_2.Size = UDim2.new(0, 200, 0, 32)
+G.TextButton_2.AutoButtonColor = false
+G.TextButton_2.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_2.Text = ""
+G.TextButton_2.Parent = G.Main
+
+G.UICorner_5 = Instance.new("UICorner")
+G.UICorner_5.CornerRadius = UDim.new(0, 6)
+G.UICorner_5.Parent = G.TextButton_2
+
+G.UIStroke_2 = Instance.new("UIStroke")
+G.UIStroke_2.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_2.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke_2.Thickness = 1
+G.UIStroke_2.Parent = G.TextButton_2
+
+G.UIStroke_3 = Instance.new("UIStroke")
+G.UIStroke_3.Name = "ActiveStroke"
+G.UIStroke_3.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_3.Color = Color3.fromRGB(160, 32, 240)
+G.UIStroke_3.Thickness = 1.5
+G.UIStroke_3.Transparency = 0.25
+G.UIStroke_3.Parent = G.TextButton_2
+
+G.Frame_2 = Instance.new("Frame")
+G.Frame_2.Name = "AccentBar"
+G.Frame_2.BackgroundColor3 = Color3.fromRGB(160, 32, 240)
+G.Frame_2.BorderSizePixel = 0
+G.Frame_2.Position = UDim2.new(0, 0, 0, 6)
+G.Frame_2.Size = UDim2.new(0, 3, 0, 20)
+G.Frame_2.Parent = G.TextButton_2
+
+G.UICorner_6 = Instance.new("UICorner")
+G.UICorner_6.CornerRadius = UDim.new(0, 2)
+G.UICorner_6.Parent = G.Frame_2
+
+G.TextLabel_4 = Instance.new("TextLabel")
+G.TextLabel_4.Name = "ActivateTitle"
+G.TextLabel_4.BackgroundTransparency = 1
+G.TextLabel_4.Position = UDim2.new(0, 0, 0, 0)
+G.TextLabel_4.Size = UDim2.new(1, 0, 1, 0)
+G.TextLabel_4.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_4.Text = "ACTIVATE"
+G.TextLabel_4.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextLabel_4.TextSize = 13
+G.TextLabel_4.TextXAlignment = Enum.TextXAlignment.Center
+G.TextLabel_4.Parent = G.TextButton_2
+
+G.TextLabel_6 = Instance.new("TextLabel")
+G.TextLabel_6.BackgroundTransparency = 1
+G.TextLabel_6.Position = UDim2.new(0, 10, 0, 70)
+G.TextLabel_6.Size = UDim2.new(0, 100, 0, 10)
+G.TextLabel_6.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_6.Text = "MODE"
+G.TextLabel_6.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_6.TextSize = 7
+G.TextLabel_6.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_6.Parent = G.Main
+
+G.TextButton_3 = Instance.new("TextButton")
+G.TextButton_3.Name = "LowMode"
+G.TextButton_3.BackgroundColor3 = Color3.fromRGB(160, 32, 240)
+G.TextButton_3.BackgroundTransparency = 0.12
+G.TextButton_3.BorderSizePixel = 0
+G.TextButton_3.Position = UDim2.new(0, 10, 0, 82)
+G.TextButton_3.Size = UDim2.new(0, 62, 0, 22)
+G.TextButton_3.AutoButtonColor = false
+G.TextButton_3.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_3.Text = "LOW"
+G.TextButton_3.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_3.TextSize = 9
+G.TextButton_3.Parent = G.Main
+
+G.UICorner_7 = Instance.new("UICorner")
+G.UICorner_7.CornerRadius = UDim.new(0, 6)
+G.UICorner_7.Parent = G.TextButton_3
+
+G.UIStroke_4 = Instance.new("UIStroke")
+G.UIStroke_4.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_4.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke_4.Thickness = 1
+G.UIStroke_4.Parent = G.TextButton_3
+
+G.TextButton_4 = Instance.new("TextButton")
+G.TextButton_4.Name = "MedMode"
+G.TextButton_4.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_4.BackgroundTransparency = 0.12
+G.TextButton_4.BorderSizePixel = 0
+G.TextButton_4.Position = UDim2.new(0, 79, 0, 82)
+G.TextButton_4.Size = UDim2.new(0, 62, 0, 22)
+G.TextButton_4.AutoButtonColor = false
+G.TextButton_4.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_4.Text = "MED"
+G.TextButton_4.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextButton_4.TextSize = 9
+G.TextButton_4.Parent = G.Main
+
+G.UICorner_8 = Instance.new("UICorner")
+G.UICorner_8.CornerRadius = UDim.new(0, 6)
+G.UICorner_8.Parent = G.TextButton_4
+
+G.UIStroke_5 = Instance.new("UIStroke")
+G.UIStroke_5.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_5.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke_5.Thickness = 1
+G.UIStroke_5.Parent = G.TextButton_4
+
+G.TextButton_5 = Instance.new("TextButton")
+G.TextButton_5.Name = "HighMode"
+G.TextButton_5.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_5.BackgroundTransparency = 0.12
+G.TextButton_5.BorderSizePixel = 0
+G.TextButton_5.Position = UDim2.new(0, 148, 0, 82)
+G.TextButton_5.Size = UDim2.new(0, 62, 0, 22)
+G.TextButton_5.AutoButtonColor = false
+G.TextButton_5.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_5.Text = "HIGH"
+G.TextButton_5.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextButton_5.TextSize = 9
+G.TextButton_5.Parent = G.Main
+
+G.UICorner_9 = Instance.new("UICorner")
+G.UICorner_9.CornerRadius = UDim.new(0, 6)
+G.UICorner_9.Parent = G.TextButton_5
+
+G.UIStroke_6 = Instance.new("UIStroke")
+G.UIStroke_6.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_6.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke_6.Thickness = 1
+G.UIStroke_6.Parent = G.TextButton_5
+
+-- ===================== MEGA X BOX (теперь с логикой V2) =====================
+G.TextButton_Mega = Instance.new("TextButton")
+G.TextButton_Mega.Name = "MegaMode"
+G.TextButton_Mega.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_Mega.BackgroundTransparency = 0.12
+G.TextButton_Mega.BorderSizePixel = 0
+G.TextButton_Mega.Position = UDim2.new(0, 10, 0, 112)
+G.TextButton_Mega.Size = UDim2.new(0, 200, 0, 22)
+G.TextButton_Mega.AutoButtonColor = false
+G.TextButton_Mega.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_Mega.Text = "MEGA X"
+G.TextButton_Mega.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextButton_Mega.TextSize = 9
+G.TextButton_Mega.Parent = G.Main
+
+G.UICorner_Mega = Instance.new("UICorner")
+G.UICorner_Mega.CornerRadius = UDim.new(0, 6)
+G.UICorner_Mega.Parent = G.TextButton_Mega
+
+G.UIStroke_Mega = Instance.new("UIStroke")
+G.UIStroke_Mega.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_Mega.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke_Mega.Thickness = 1
+G.UIStroke_Mega.Parent = G.TextButton_Mega
+
+-- ===================== SETTINGS =====================
+G.Settings = Instance.new("CanvasGroup")
+G.Settings.Name = "Settings"
+G.Settings.Active = true
+G.Settings.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Settings.BorderSizePixel = 0
+G.Settings.Position = UDim2.new(0, 450, 0, 80)
+G.Settings.Size = UDim2.new(0, 220, 0, 320)
+G.Settings.Visible = false
+G.Settings.Parent = G.SOUNDPINGLAGGER
+
+G.UICorner_10 = Instance.new("UICorner")
+G.UICorner_10.CornerRadius = UDim.new(0, 10)
+G.UICorner_10.Parent = G.Settings
+
+G.SoundPurpleMovingOutline_2 = Instance.new("UIStroke")
+G.SoundPurpleMovingOutline_2.Name = "SoundPurpleMovingOutline"
+G.SoundPurpleMovingOutline_2.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.SoundPurpleMovingOutline_2.Color = Color3.fromRGB(248, 244, 246)
+G.SoundPurpleMovingOutline_2.Thickness = 0.75
+G.SoundPurpleMovingOutline_2.Parent = G.Settings
+
+G.UIGradient_2 = Instance.new("UIGradient")
+G.UIGradient_2.Color = G.UIGradient.Color
+G.UIGradient_2.Rotation = 260
+G.UIGradient_2.Parent = G.SoundPurpleMovingOutline_2
+
+G.ImageLabel_2 = Instance.new("ImageLabel")
+G.ImageLabel_2.BackgroundTransparency = 1
+G.ImageLabel_2.Size = UDim2.new(1, 0, 1, 0)
+G.ImageLabel_2.Image = "rbxassetid://76096977761467"
+G.ImageLabel_2.ImageTransparency = 0.2
+G.ImageLabel_2.ScaleType = Enum.ScaleType.Crop
+G.ImageLabel_2.Parent = G.Settings
+
+G.UICorner_11 = Instance.new("UICorner")
+G.UICorner_11.CornerRadius = UDim.new(0, 10)
+G.UICorner_11.Parent = G.ImageLabel_2
+
+G.RoundedShade_2 = Instance.new("Frame")
+G.RoundedShade_2.Name = "RoundedShade"
+G.RoundedShade_2.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.RoundedShade_2.BackgroundTransparency = 0.85
+G.RoundedShade_2.BorderSizePixel = 0
+G.RoundedShade_2.Size = UDim2.new(1, 0, 1, 0)
+G.RoundedShade_2.Parent = G.Settings
+
+G.UICorner_12 = Instance.new("UICorner")
+G.UICorner_12.CornerRadius = UDim.new(0, 10)
+G.UICorner_12.Parent = G.RoundedShade_2
+
+G.SoundGUIScale_2 = Instance.new("UIScale")
+G.SoundGUIScale_2.Name = "SoundGUIScale"
+G.SoundGUIScale_2.Parent = G.Settings
+
+G.Frame_3 = Instance.new("Frame")
+G.Frame_3.Active = true
+G.Frame_3.BackgroundTransparency = 1
+G.Frame_3.Size = UDim2.new(0, 185, 0, 30)
+G.Frame_3.Parent = G.Settings
+
+G.TextLabel_7 = Instance.new("TextLabel")
+G.TextLabel_7.BackgroundTransparency = 1
+G.TextLabel_7.Position = UDim2.new(0, 10, 0, 3)
+G.TextLabel_7.Size = UDim2.new(0, 172, 0, 15)
+G.TextLabel_7.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Heavy, Enum.FontStyle.Normal)
+G.TextLabel_7.Text = "SOUND PINGLAGGER"
+G.TextLabel_7.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextLabel_7.TextSize = 10
+G.TextLabel_7.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_7.Parent = G.Frame_3
+
+G.TextLabel_8 = Instance.new("TextLabel")
+G.TextLabel_8.BackgroundTransparency = 1
+G.TextLabel_8.Position = UDim2.new(0, 10, 0, 19)
+G.TextLabel_8.Size = UDim2.new(0, 170, 0, 10)
+G.TextLabel_8.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_8.Text = "C O N F I G U R A T I O N"
+G.TextLabel_8.TextColor3 = Color3.fromRGB(160, 32, 240)
+G.TextLabel_8.TextSize = 6
+G.TextLabel_8.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_8.Parent = G.Frame_3
+
+G.TextButton_6 = Instance.new("TextButton")
+G.TextButton_6.Name = "CloseSettings"
+G.TextButton_6.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_6.BackgroundTransparency = 0.12
+G.TextButton_6.BorderSizePixel = 0
+G.TextButton_6.Position = UDim2.new(0, 192, 0, 6)
+G.TextButton_6.Size = UDim2.new(0, 20, 0, 20)
+G.TextButton_6.AutoButtonColor = false
+G.TextButton_6.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_6.Text = "x"
+G.TextButton_6.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_6.TextSize = 9
+G.TextButton_6.Parent = G.Settings
+
+G.UICorner_13 = Instance.new("UICorner")
+G.UICorner_13.CornerRadius = UDim.new(0, 6)
+G.UICorner_13.Parent = G.TextButton_6
+
+G.UIStroke_7 = Instance.new("UIStroke")
+G.UIStroke_7.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+G.UIStroke_7.Color = Color3.fromRGB(248, 244, 246)
+G.UIStroke_7.Thickness = 1
+G.UIStroke_7.Parent = G.TextButton_6
+
+local function createTabButton(name, text, posX, selected)
+    local btn = Instance.new("TextButton")
+    btn.Name = name
+    btn.BackgroundColor3 = selected and Color3.fromRGB(90, 10, 120) or Color3.fromRGB(17, 15, 20)
+    btn.BackgroundTransparency = 0.12
+    btn.BorderSizePixel = 0
+    btn.Position = UDim2.new(0, posX, 0, 36)
+    btn.Size = UDim2.new(0, 64, 0, 22)
+    btn.AutoButtonColor = false
+    btn.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+    btn.Text = text
+    btn.TextColor3 = Color3.fromRGB(248, 244, 246)
+    btn.TextSize = 9
+    btn.Parent = G.Settings
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = btn
+    local stroke = Instance.new("UIStroke")
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Color = Color3.fromRGB(248, 244, 246)
+    stroke.Thickness = 1
+    stroke.Parent = btn
+    return btn
+end
+
+G.TextButton_7 = createTabButton("TuneTab", "TUNE", 8, true)
+G.TextButton_8 = createTabButton("BindsTab", "BINDS", 78, false)
+G.TextButton_9 = createTabButton("StyleTab", "STYLE", 148, false)
+
+-- ===================== TUNE FRAME =====================
+G.Frame_4 = Instance.new("Frame")
+G.Frame_4.Name = "TuneFrame"
+G.Frame_4.BackgroundTransparency = 1
+G.Frame_4.Position = UDim2.new(0, 8, 0, 63)
+G.Frame_4.Size = UDim2.new(0, 204, 0, 250)
+G.Frame_4.Parent = G.Settings
+
+G.TextLabel_9 = Instance.new("TextLabel")
+G.TextLabel_9.BackgroundTransparency = 1
+G.TextLabel_9.Position = UDim2.new(0, 2, 0, 0)
+G.TextLabel_9.Size = UDim2.new(0, 202, 0, 18)
+G.TextLabel_9.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_9.Text = "01 / LOW MODE CONTROLS"
+G.TextLabel_9.TextColor3 = Color3.fromRGB(160, 32, 240)
+G.TextLabel_9.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_9.Parent = G.Frame_4
+
+local function createToggleRow(parent, name, label, posY, defaultOn)
+    local frame = Instance.new("Frame")
+    frame.Name = name
+    frame.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+    frame.BackgroundTransparency = 0.18
+    frame.BorderSizePixel = 0
+    frame.Position = UDim2.new(0, 0, 0, posY)
+    frame.Size = UDim2.new(0, 204, 0, 24)
+    frame.Parent = parent
+    Instance.new("UICorner").Parent = frame
+    local st = Instance.new("UIStroke")
+    st.Color = Color3.fromRGB(248, 244, 246)
+    st.Thickness = 1
+    st.Parent = frame
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.new(0, 9, 0, 2)
+    lbl.Size = UDim2.new(0, 140, 0, 20)
+    lbl.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+    lbl.Text = label
+    lbl.TextColor3 = Color3.fromRGB(248, 244, 246)
+    lbl.TextSize = 9
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = frame
+    local btn = Instance.new("TextButton")
+    btn.Name = "Toggle"
+    btn.BackgroundColor3 = defaultOn and Color3.fromRGB(160, 32, 240) or Color3.fromRGB(17, 15, 20)
+    btn.BackgroundTransparency = 0.12
+    btn.BorderSizePixel = 0
+    btn.Position = UDim2.new(0, 157, 0, 2)
+    btn.Size = UDim2.new(0, 38, 0, 20)
+    btn.AutoButtonColor = false
+    btn.Text = ""
+    btn.Parent = frame
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local st2 = Instance.new("UIStroke")
+    st2.Color = Color3.fromRGB(248, 244, 246)
+    st2.Thickness = 1
+    st2.Parent = btn
+    local knob = Instance.new("Frame")
+    knob.Name = "Knob"
+    knob.BackgroundColor3 = Color3.fromRGB(248, 244, 246)
+    knob.BorderSizePixel = 0
+    knob.Position = defaultOn and UDim2.new(0, 21, 0, 3) or UDim2.new(0, 3, 0, 3)
+    knob.Size = UDim2.new(0, 14, 0, 14)
+    knob.Parent = btn
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(0, 7)
+    return frame, btn, knob
+end
+
+local autoFrame, autoBtn, autoKnob = createToggleRow(G.Frame_4, "AutoBrainrot", "Auto Brainrot", 30, true)
+local fpsFrame, fpsBtn, fpsKnob = createToggleRow(G.Frame_4, "FPSBoost", "FPS Boost", 60, false)
+local ultraFrame, ultraBtn, ultraKnob = createToggleRow(G.Frame_4, "UltraAntiLag", "Ultra Anti Lag", 90, false)
+
+-- MEGA V2 controls (показываются только когда выбран MEGA)
+local megaCfgFrame = Instance.new("Frame")
+megaCfgFrame.Name = "MegaCfgFrame"
+megaCfgFrame.BackgroundTransparency = 1
+megaCfgFrame.Position = UDim2.new(0, 0, 0, 120)
+megaCfgFrame.Size = UDim2.new(0, 204, 0, 110)
+megaCfgFrame.Visible = false
+megaCfgFrame.Parent = G.Frame_4
+
+local function createInputRow(parent, label, posY, defaultText, placeholder)
+    local frame = Instance.new("Frame")
+    frame.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+    frame.BackgroundTransparency = 0.18
+    frame.BorderSizePixel = 0
+    frame.Position = UDim2.new(0, 0, 0, posY)
+    frame.Size = UDim2.new(0, 204, 0, 24)
+    frame.Parent = parent
+    Instance.new("UICorner").Parent = frame
+    local st = Instance.new("UIStroke")
+    st.Color = Color3.fromRGB(248, 244, 246)
+    st.Thickness = 1
+    st.Parent = frame
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.new(0, 9, 0, 2)
+    lbl.Size = UDim2.new(0, 90, 0, 20)
+    lbl.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+    lbl.Text = label
+    lbl.TextColor3 = Color3.fromRGB(248, 244, 246)
+    lbl.TextSize = 9
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = frame
+    local box = Instance.new("TextBox")
+    box.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+    box.BackgroundTransparency = 0.12
+    box.BorderSizePixel = 0
+    box.Position = UDim2.new(0, 105, 0, 2)
+    box.Size = UDim2.new(0, 90, 0, 20)
+    box.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+    box.Text = defaultText
+    box.PlaceholderText = placeholder or ""
+    box.TextColor3 = Color3.fromRGB(248, 244, 246)
+    box.TextSize = 9
+    box.ClearTextOnFocus = false
+    box.Parent = frame
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+    local st2 = Instance.new("UIStroke")
+    st2.Color = Color3.fromRGB(248, 244, 246)
+    st2.Thickness = 1
+    st2.Parent = box
+    return box
+end
+
+local megaPowerBox = createInputRow(megaCfgFrame, "Power", 0, tostring(MegaV2.getCfg().power), "100000")
+local megaDelayBox = createInputRow(megaCfgFrame, "Delay", 28, string.format("%.3f", MegaV2.getCfg().delay), "0.125")
+local megaKeyBox   = createInputRow(megaCfgFrame, "Keybind", 56, MegaV2.getCfg().keybind, "F")
+
+G.TextButton_14 = Instance.new("TextButton")
+G.TextButton_14.Name = "ResetMode"
+G.TextButton_14.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_14.BackgroundTransparency = 0.12
+G.TextButton_14.BorderSizePixel = 0
+G.TextButton_14.Position = UDim2.new(0, 0, 0, 240)
+G.TextButton_14.Size = UDim2.new(0, 100, 0, 18)
+G.TextButton_14.AutoButtonColor = false
+G.TextButton_14.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_14.Text = "Reset mode"
+G.TextButton_14.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_14.Parent = G.Frame_4
+Instance.new("UICorner", G.TextButton_14).CornerRadius = UDim.new(0, 6)
+local s6 = Instance.new("UIStroke")
+s6.Color = Color3.fromRGB(248, 244, 246)
+s6.Thickness = 1
+s6.Parent = G.TextButton_14
+
+G.TextButton_15 = Instance.new("TextButton")
+G.TextButton_15.Name = "ResetAll"
+G.TextButton_15.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_15.BackgroundTransparency = 0.12
+G.TextButton_15.BorderSizePixel = 0
+G.TextButton_15.Position = UDim2.new(0, 104, 0, 240)
+G.TextButton_15.Size = UDim2.new(0, 100, 0, 18)
+G.TextButton_15.AutoButtonColor = false
+G.TextButton_15.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_15.Text = "Reset all"
+G.TextButton_15.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_15.Parent = G.Frame_4
+Instance.new("UICorner", G.TextButton_15).CornerRadius = UDim.new(0, 6)
+local s7 = Instance.new("UIStroke")
+s7.Color = Color3.fromRGB(248, 244, 246)
+s7.Thickness = 1
+s7.Parent = G.TextButton_15
+
+-- ===================== BINDS FRAME =====================
+G.Frame_13 = Instance.new("Frame")
+G.Frame_13.Name = "BindsFrame"
+G.Frame_13.BackgroundTransparency = 1
+G.Frame_13.Position = UDim2.new(0, 8, 0, 63)
+G.Frame_13.Size = UDim2.new(0, 204, 0, 209)
+G.Frame_13.Visible = false
+G.Frame_13.Parent = G.Settings
+
+G.TextLabel_17 = Instance.new("TextLabel")
+G.TextLabel_17.BackgroundTransparency = 1
+G.TextLabel_17.Position = UDim2.new(0, 2, 0, 0)
+G.TextLabel_17.Size = UDim2.new(0, 202, 0, 18)
+G.TextLabel_17.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_17.Text = "02 / INPUT BINDINGS"
+G.TextLabel_17.TextColor3 = Color3.fromRGB(160, 32, 240)
+G.TextLabel_17.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_17.Parent = G.Frame_13
+
+G.Frame_14 = Instance.new("Frame")
+G.Frame_14.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Frame_14.BackgroundTransparency = 0.18
+G.Frame_14.BorderSizePixel = 0
+G.Frame_14.Position = UDim2.new(0, 0, 0, 24)
+G.Frame_14.Size = UDim2.new(0, 204, 0, 47)
+G.Frame_14.Parent = G.Frame_13
+Instance.new("UICorner").Parent = G.Frame_14
+local s8 = Instance.new("UIStroke")
+s8.Color = Color3.fromRGB(248, 244, 246)
+s8.Thickness = 1
+s8.Parent = G.Frame_14
+
+G.TextLabel_18 = Instance.new("TextLabel")
+G.TextLabel_18.BackgroundTransparency = 1
+G.TextLabel_18.Position = UDim2.new(0, 9, 0, 3)
+G.TextLabel_18.Size = UDim2.new(0, 185, 0, 12)
+G.TextLabel_18.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_18.Text = "KEYBOARD"
+G.TextLabel_18.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_18.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_18.Parent = G.Frame_14
+
+G.TextButton_16 = Instance.new("TextButton")
+G.TextButton_16.Name = "KeyBind"
+G.TextButton_16.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_16.BackgroundTransparency = 0.12
+G.TextButton_16.BorderSizePixel = 0
+G.TextButton_16.Position = UDim2.new(0, 9, 0, 19)
+G.TextButton_16.Size = UDim2.new(0, 150, 0, 22)
+G.TextButton_16.AutoButtonColor = false
+G.TextButton_16.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_16.Text = "F"
+G.TextButton_16.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_16.TextSize = 9
+G.TextButton_16.Parent = G.Frame_14
+Instance.new("UICorner", G.TextButton_16).CornerRadius = UDim.new(0, 6)
+local s9 = Instance.new("UIStroke")
+s9.Color = Color3.fromRGB(248, 244, 246)
+s9.Thickness = 1
+s9.Parent = G.TextButton_16
+
+G.TextButton_17 = Instance.new("TextButton")
+G.TextButton_17.Name = "ClearKey"
+G.TextButton_17.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_17.BackgroundTransparency = 0.12
+G.TextButton_17.BorderSizePixel = 0
+G.TextButton_17.Position = UDim2.new(0, 168, 0, 19)
+G.TextButton_17.Size = UDim2.new(0, 27, 0, 22)
+G.TextButton_17.AutoButtonColor = false
+G.TextButton_17.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_17.Text = "x"
+G.TextButton_17.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_17.TextSize = 9
+G.TextButton_17.Parent = G.Frame_14
+Instance.new("UICorner", G.TextButton_17).CornerRadius = UDim.new(0, 6)
+local s10 = Instance.new("UIStroke")
+s10.Color = Color3.fromRGB(248, 244, 246)
+s10.Thickness = 1
+s10.Parent = G.TextButton_17
+
+G.Frame_15 = Instance.new("Frame")
+G.Frame_15.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Frame_15.BackgroundTransparency = 0.18
+G.Frame_15.BorderSizePixel = 0
+G.Frame_15.Position = UDim2.new(0, 0, 0, 78)
+G.Frame_15.Size = UDim2.new(0, 204, 0, 47)
+G.Frame_15.Parent = G.Frame_13
+Instance.new("UICorner").Parent = G.Frame_15
+local s11 = Instance.new("UIStroke")
+s11.Color = Color3.fromRGB(248, 244, 246)
+s11.Thickness = 1
+s11.Parent = G.Frame_15
+
+G.TextLabel_19 = Instance.new("TextLabel")
+G.TextLabel_19.BackgroundTransparency = 1
+G.TextLabel_19.Position = UDim2.new(0, 9, 0, 3)
+G.TextLabel_19.Size = UDim2.new(0, 185, 0, 12)
+G.TextLabel_19.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_19.Text = "CONTROLLER"
+G.TextLabel_19.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_19.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_19.Parent = G.Frame_15
+
+G.TextButton_18 = Instance.new("TextButton")
+G.TextButton_18.Name = "ControllerBind"
+G.TextButton_18.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_18.BackgroundTransparency = 0.12
+G.TextButton_18.BorderSizePixel = 0
+G.TextButton_18.Position = UDim2.new(0, 9, 0, 19)
+G.TextButton_18.Size = UDim2.new(0, 150, 0, 22)
+G.TextButton_18.AutoButtonColor = false
+G.TextButton_18.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_18.Text = "ButtonR2"
+G.TextButton_18.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_18.TextSize = 9
+G.TextButton_18.Parent = G.Frame_15
+Instance.new("UICorner", G.TextButton_18).CornerRadius = UDim.new(0, 6)
+local s12 = Instance.new("UIStroke")
+s12.Color = Color3.fromRGB(248, 244, 246)
+s12.Thickness = 1
+s12.Parent = G.TextButton_18
+
+G.TextButton_19 = Instance.new("TextButton")
+G.TextButton_19.Name = "ClearController"
+G.TextButton_19.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_19.BackgroundTransparency = 0.12
+G.TextButton_19.BorderSizePixel = 0
+G.TextButton_19.Position = UDim2.new(0, 168, 0, 19)
+G.TextButton_19.Size = UDim2.new(0, 27, 0, 22)
+G.TextButton_19.AutoButtonColor = false
+G.TextButton_19.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_19.Text = "x"
+G.TextButton_19.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_19.TextSize = 9
+G.TextButton_19.Parent = G.Frame_15
+Instance.new("UICorner", G.TextButton_19).CornerRadius = UDim.new(0, 6)
+local s13 = Instance.new("UIStroke")
+s13.Color = Color3.fromRGB(248, 244, 246)
+s13.Thickness = 1
+s13.Parent = G.TextButton_19
+
+G.Frame_16 = Instance.new("Frame")
+G.Frame_16.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Frame_16.BackgroundTransparency = 0.18
+G.Frame_16.BorderSizePixel = 0
+G.Frame_16.Position = UDim2.new(0, 0, 0, 132)
+G.Frame_16.Size = UDim2.new(0, 204, 0, 51)
+G.Frame_16.Parent = G.Frame_13
+Instance.new("UICorner").Parent = G.Frame_16
+local s14 = Instance.new("UIStroke")
+s14.Color = Color3.fromRGB(248, 244, 246)
+s14.Thickness = 1
+s14.Parent = G.Frame_16
+
+G.TextLabel_20 = Instance.new("TextLabel")
+G.TextLabel_20.BackgroundTransparency = 1
+G.TextLabel_20.Position = UDim2.new(0, 8, 0, 4)
+G.TextLabel_20.Size = UDim2.new(0, 188, 0, 12)
+G.TextLabel_20.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_20.Text = "GUI SIZE  /  BOTH WINDOWS"
+G.TextLabel_20.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_20.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_20.Parent = G.Frame_16
+
+G.TextButton_20 = Instance.new("TextButton")
+G.TextButton_20.Name = "SizeMinus"
+G.TextButton_20.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_20.BackgroundTransparency = 0.12
+G.TextButton_20.BorderSizePixel = 0
+G.TextButton_20.Position = UDim2.new(0, 8, 0, 23)
+G.TextButton_20.Size = UDim2.new(0, 24, 0, 22)
+G.TextButton_20.AutoButtonColor = false
+G.TextButton_20.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_20.Text = "-"
+G.TextButton_20.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_20.TextSize = 9
+G.TextButton_20.Parent = G.Frame_16
+Instance.new("UICorner", G.TextButton_20).CornerRadius = UDim.new(0, 6)
+local s15 = Instance.new("UIStroke")
+s15.Color = Color3.fromRGB(248, 244, 246)
+s15.Thickness = 1
+s15.Parent = G.TextButton_20
+
+G.TextButton_21 = Instance.new("TextButton")
+G.TextButton_21.Name = "SizePlus"
+G.TextButton_21.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_21.BackgroundTransparency = 0.12
+G.TextButton_21.BorderSizePixel = 0
+G.TextButton_21.Position = UDim2.new(0, 172, 0, 23)
+G.TextButton_21.Size = UDim2.new(0, 24, 0, 22)
+G.TextButton_21.AutoButtonColor = false
+G.TextButton_21.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_21.Text = "+"
+G.TextButton_21.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_21.TextSize = 9
+G.TextButton_21.Parent = G.Frame_16
+Instance.new("UICorner", G.TextButton_21).CornerRadius = UDim.new(0, 6)
+local s16 = Instance.new("UIStroke")
+s16.Color = Color3.fromRGB(248, 244, 246)
+s16.Thickness = 1
+s16.Parent = G.TextButton_21
+
+G.GUISizePercent = Instance.new("TextBox")
+G.GUISizePercent.Name = "GUISizePercent"
+G.GUISizePercent.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.GUISizePercent.BackgroundTransparency = 0.15
+G.GUISizePercent.BorderSizePixel = 0
+G.GUISizePercent.Position = UDim2.new(0, 40, 0, 23)
+G.GUISizePercent.Size = UDim2.new(0, 124, 0, 22)
+G.GUISizePercent.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.GUISizePercent.Text = "100%"
+G.GUISizePercent.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.GUISizePercent.TextSize = 10
+G.GUISizePercent.ClearTextOnFocus = false
+G.GUISizePercent.PlaceholderText = "50-150%"
+G.GUISizePercent.Parent = G.Frame_16
+Instance.new("UICorner", G.GUISizePercent).CornerRadius = UDim.new(0, 5)
+local s17 = Instance.new("UIStroke")
+s17.Color = Color3.fromRGB(248, 244, 246)
+s17.Thickness = 1
+s17.Parent = G.GUISizePercent
+
+G.TextLabel_21 = Instance.new("TextLabel")
+G.TextLabel_21.BackgroundTransparency = 1
+G.TextLabel_21.Position = UDim2.new(0, 2, 0, 188)
+G.TextLabel_21.Size = UDim2.new(0, 200, 0, 20)
+G.TextLabel_21.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Regular, Enum.FontStyle.Normal)
+G.TextLabel_21.Text = "Click to rebind / Esc: cancel\nLeft Ctrl: hide / show"
+G.TextLabel_21.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_21.TextSize = 7
+G.TextLabel_21.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_21.Parent = G.Frame_13
+
+-- ===================== STYLE FRAME =====================
+G.Frame_17 = Instance.new("Frame")
+G.Frame_17.Name = "StyleFrame"
+G.Frame_17.BackgroundTransparency = 1
+G.Frame_17.Position = UDim2.new(0, 8, 0, 63)
+G.Frame_17.Size = UDim2.new(0, 204, 0, 209)
+G.Frame_17.Visible = false
+G.Frame_17.Parent = G.Settings
+
+G.TextLabel_22 = Instance.new("TextLabel")
+G.TextLabel_22.BackgroundTransparency = 1
+G.TextLabel_22.Position = UDim2.new(0, 1, 0, 0)
+G.TextLabel_22.Size = UDim2.new(0, 202, 0, 18)
+G.TextLabel_22.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_22.Text = "03 / SOUND BACKGROUNDS"
+G.TextLabel_22.TextColor3 = Color3.fromRGB(160, 32, 240)
+G.TextLabel_22.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_22.Parent = G.Frame_17
+
+local bgIds = {
+    "rbxassetid://126834449278732",
+    "rbxassetid://107288887432442",
+    "rbxassetid://126284667874321",
+    "rbxassetid://76096977761467"
+}
+local bgNames = {"BG 1", "BG 2", "BG 3", "BG 4"}
+local bgButtons = {}
+
+for i = 1, 4 do
+    local btn = Instance.new("TextButton")
+    btn.Name = "BG" .. i
+    btn.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+    btn.BackgroundTransparency = 0.12
+    btn.BorderSizePixel = 0
+    btn.ClipsDescendants = true
+    btn.Position = UDim2.new(0, (i % 2 == 1) and 0 or 105, 0, (i <= 2) and 22 or 60)
+    btn.Size = UDim2.new(0, 99, 0, 32)
+    btn.AutoButtonColor = false
+    btn.Text = ""
+    btn.Parent = G.Frame_17
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    local st = Instance.new("UIStroke")
+    st.Color = Color3.fromRGB(248, 244, 246)
+    st.Thickness = 1
+    st.Parent = btn
+    local img = Instance.new("ImageLabel")
+    img.BackgroundTransparency = 1
+    img.Size = UDim2.new(1, 0, 1, 0)
+    img.Image = bgIds[i]
+    img.ImageTransparency = 0.15
+    img.ScaleType = Enum.ScaleType.Crop
+    img.Parent = btn
+    Instance.new("UICorner", img).CornerRadius = UDim.new(0, 6)
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+    nameLbl.BackgroundTransparency = 0.2
+    nameLbl.Position = UDim2.new(0, 4, 0, 15)
+    nameLbl.Size = UDim2.new(0, 91, 0, 14)
+    nameLbl.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+    nameLbl.Text = bgNames[i]
+    nameLbl.TextColor3 = Color3.fromRGB(248, 244, 246)
+    nameLbl.Parent = btn
+    Instance.new("UICorner", nameLbl).CornerRadius = UDim.new(0, 4)
+    local selectStroke = Instance.new("UIStroke")
+    selectStroke.Name = "SelectStroke"
+    selectStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    selectStroke.Color = Color3.fromRGB(160, 32, 240)
+    selectStroke.Thickness = 2
+    selectStroke.Transparency = (i == 4) and 0 or 1
+    selectStroke.Parent = btn
+    bgButtons[i] = btn
+end
+
+G.Frame_18 = Instance.new("Frame")
+G.Frame_18.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Frame_18.BackgroundTransparency = 0.18
+G.Frame_18.BorderSizePixel = 0
+G.Frame_18.Position = UDim2.new(0, 0, 0, 100)
+G.Frame_18.Size = UDim2.new(0, 204, 0, 44)
+G.Frame_18.Parent = G.Frame_17
+Instance.new("UICorner").Parent = G.Frame_18
+local s18 = Instance.new("UIStroke")
+s18.Color = Color3.fromRGB(248, 244, 246)
+s18.Thickness = 1
+s18.Parent = G.Frame_18
+
+G.TextLabel_27 = Instance.new("TextLabel")
+G.TextLabel_27.Name = "VisLabel"
+G.TextLabel_27.BackgroundTransparency = 1
+G.TextLabel_27.Position = UDim2.new(0, 8, 0, 3)
+G.TextLabel_27.Size = UDim2.new(0, 188, 0, 14)
+G.TextLabel_27.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_27.Text = "BACKGROUND VISIBILITY  80%"
+G.TextLabel_27.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextLabel_27.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_27.Parent = G.Frame_18
+
+G.TextButton_26 = Instance.new("TextButton")
+G.TextButton_26.Name = "VisMinus"
+G.TextButton_26.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_26.BackgroundTransparency = 0.12
+G.TextButton_26.BorderSizePixel = 0
+G.TextButton_26.Position = UDim2.new(0, 8, 0, 21)
+G.TextButton_26.Size = UDim2.new(0, 23, 0, 18)
+G.TextButton_26.AutoButtonColor = false
+G.TextButton_26.Text = "-"
+G.TextButton_26.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_26.TextSize = 9
+G.TextButton_26.Parent = G.Frame_18
+Instance.new("UICorner", G.TextButton_26).CornerRadius = UDim.new(0, 6)
+local s19 = Instance.new("UIStroke")
+s19.Color = Color3.fromRGB(248, 244, 246)
+s19.Thickness = 1
+s19.Parent = G.TextButton_26
+
+G.TextButton_27 = Instance.new("TextButton")
+G.TextButton_27.Name = "VisPlus"
+G.TextButton_27.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_27.BackgroundTransparency = 0.12
+G.TextButton_27.BorderSizePixel = 0
+G.TextButton_27.Position = UDim2.new(0, 173, 0, 21)
+G.TextButton_27.Size = UDim2.new(0, 23, 0, 18)
+G.TextButton_27.AutoButtonColor = false
+G.TextButton_27.Text = "+"
+G.TextButton_27.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_27.TextSize = 9
+G.TextButton_27.Parent = G.Frame_18
+Instance.new("UICorner", G.TextButton_27).CornerRadius = UDim.new(0, 6)
+local s20 = Instance.new("UIStroke")
+s20.Color = Color3.fromRGB(248, 244, 246)
+s20.Thickness = 1
+s20.Parent = G.TextButton_27
+
+G.VisibilitySlider = Instance.new("TextButton")
+G.VisibilitySlider.Name = "VisibilitySlider"
+G.VisibilitySlider.BackgroundColor3 = Color3.fromRGB(248, 244, 246)
+G.VisibilitySlider.BorderSizePixel = 0
+G.VisibilitySlider.Position = UDim2.new(0, 40, 0, 25)
+G.VisibilitySlider.Size = UDim2.new(0, 124, 0, 10)
+G.VisibilitySlider.AutoButtonColor = false
+G.VisibilitySlider.Text = ""
+G.VisibilitySlider.Parent = G.Frame_18
+Instance.new("UICorner", G.VisibilitySlider).CornerRadius = UDim.new(0, 6)
+
+G.Frame_19 = Instance.new("Frame")
+G.Frame_19.Name = "VisFill"
+G.Frame_19.BackgroundColor3 = Color3.fromRGB(160, 32, 240)
+G.Frame_19.BorderSizePixel = 0
+G.Frame_19.Size = UDim2.new(0.8, 0, 1, 0)
+G.Frame_19.Parent = G.VisibilitySlider
+Instance.new("UICorner", G.Frame_19).CornerRadius = UDim.new(0, 6)
+
+G.Frame_20 = Instance.new("Frame")
+G.Frame_20.BackgroundColor3 = Color3.fromRGB(5, 5, 8)
+G.Frame_20.BackgroundTransparency = 0.18
+G.Frame_20.BorderSizePixel = 0
+G.Frame_20.Position = UDim2.new(0, 0, 0, 150)
+G.Frame_20.Size = UDim2.new(0, 204, 0, 44)
+G.Frame_20.Parent = G.Frame_17
+Instance.new("UICorner").Parent = G.Frame_20
+local s21 = Instance.new("UIStroke")
+s21.Color = Color3.fromRGB(248, 244, 246)
+s21.Thickness = 1
+s21.Parent = G.Frame_20
+
+G.TextLabel_28 = Instance.new("TextLabel")
+G.TextLabel_28.Name = "TransLabel"
+G.TextLabel_28.BackgroundTransparency = 1
+G.TextLabel_28.Position = UDim2.new(0, 8, 0, 3)
+G.TextLabel_28.Size = UDim2.new(0, 188, 0, 14)
+G.TextLabel_28.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextLabel_28.Text = "GUI TRANSPARENCY  0%"
+G.TextLabel_28.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextLabel_28.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_28.Parent = G.Frame_20
+
+G.TextButton_28 = Instance.new("TextButton")
+G.TextButton_28.Name = "TransMinus"
+G.TextButton_28.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_28.BackgroundTransparency = 0.12
+G.TextButton_28.BorderSizePixel = 0
+G.TextButton_28.Position = UDim2.new(0, 8, 0, 21)
+G.TextButton_28.Size = UDim2.new(0, 23, 0, 18)
+G.TextButton_28.AutoButtonColor = false
+G.TextButton_28.Text = "-"
+G.TextButton_28.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_28.TextSize = 9
+G.TextButton_28.Parent = G.Frame_20
+Instance.new("UICorner", G.TextButton_28).CornerRadius = UDim.new(0, 6)
+local s22 = Instance.new("UIStroke")
+s22.Color = Color3.fromRGB(248, 244, 246)
+s22.Thickness = 1
+s22.Parent = G.TextButton_28
+
+G.TextButton_29 = Instance.new("TextButton")
+G.TextButton_29.Name = "TransPlus"
+G.TextButton_29.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_29.BackgroundTransparency = 0.12
+G.TextButton_29.BorderSizePixel = 0
+G.TextButton_29.Position = UDim2.new(0, 173, 0, 21)
+G.TextButton_29.Size = UDim2.new(0, 23, 0, 18)
+G.TextButton_29.AutoButtonColor = false
+G.TextButton_29.Text = "+"
+G.TextButton_29.TextColor3 = Color3.fromRGB(248, 244, 246)
+G.TextButton_29.TextSize = 9
+G.TextButton_29.Parent = G.Frame_20
+Instance.new("UICorner", G.TextButton_29).CornerRadius = UDim.new(0, 6)
+local s23 = Instance.new("UIStroke")
+s23.Color = Color3.fromRGB(248, 244, 246)
+s23.Thickness = 1
+s23.Parent = G.TextButton_29
+
+G.GUITransparencySlider = Instance.new("TextButton")
+G.GUITransparencySlider.Name = "GUITransparencySlider"
+G.GUITransparencySlider.BackgroundColor3 = Color3.fromRGB(248, 244, 246)
+G.GUITransparencySlider.BorderSizePixel = 0
+G.GUITransparencySlider.Position = UDim2.new(0, 40, 0, 25)
+G.GUITransparencySlider.Size = UDim2.new(0, 124, 0, 10)
+G.GUITransparencySlider.AutoButtonColor = false
+G.GUITransparencySlider.Text = ""
+G.GUITransparencySlider.Parent = G.Frame_20
+Instance.new("UICorner", G.GUITransparencySlider).CornerRadius = UDim.new(0, 6)
+
+G.Frame_21 = Instance.new("Frame")
+G.Frame_21.Name = "TransFill"
+G.Frame_21.BackgroundColor3 = Color3.fromRGB(160, 32, 240)
+G.Frame_21.BorderSizePixel = 0
+G.Frame_21.Size = UDim2.new(0, 0, 1, 0)
+G.Frame_21.Parent = G.GUITransparencySlider
+Instance.new("UICorner", G.Frame_21).CornerRadius = UDim.new(0, 6)
+
+G.TextLabel_29 = Instance.new("TextLabel")
+G.TextLabel_29.BackgroundTransparency = 1
+G.TextLabel_29.Position = UDim2.new(0, 2, 0, 199)
+G.TextLabel_29.Size = UDim2.new(0, 200, 0, 10)
+G.TextLabel_29.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Regular, Enum.FontStyle.Normal)
+G.TextLabel_29.Text = "Both windows / transparency 0-90%"
+G.TextLabel_29.TextColor3 = Color3.fromRGB(166, 155, 164)
+G.TextLabel_29.TextSize = 7
+G.TextLabel_29.TextXAlignment = Enum.TextXAlignment.Left
+G.TextLabel_29.Parent = G.Frame_17
+
+G.TextButton_38 = Instance.new("TextButton")
+G.TextButton_38.Name = "MiniButton"
+G.TextButton_38.BackgroundColor3 = Color3.fromRGB(17, 15, 20)
+G.TextButton_38.BackgroundTransparency = 0.12
+G.TextButton_38.BorderSizePixel = 0
+G.TextButton_38.Position = UDim2.new(0, 14, 0, 100)
+G.TextButton_38.Size = UDim2.new(0, 44, 0, 32)
+G.TextButton_38.Visible = false
+G.TextButton_38.AutoButtonColor = false
+G.TextButton_38.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Normal)
+G.TextButton_38.Text = "SOUND"
+G.TextButton_38.TextColor3 = Color3.fromRGB(160, 32, 240)
+G.TextButton_38.TextSize = 9
+G.TextButton_38.Parent = G.SOUNDPINGLAGGER
+Instance.new("UICorner", G.TextButton_38).CornerRadius = UDim.new(0, 6)
+local s25 = Instance.new("UIStroke")
+s25.Color = Color3.fromRGB(248, 244, 246)
+s25.Thickness = 1
+s25.Parent = G.TextButton_38
+
+-- ===================== UI LOGIC =====================
+
+local state = {
+    active = false,
+    mode = "LOW",
+    autoBrainrot = true,
+    fpsBoost = false,
+    ultraAntiLag = false,
+    bgIndex = 4,
+    bgVis = 0.8,
+    guiTrans = 0,
+    guiScale = 1,
+    keyBind = Enum.KeyCode.F,
+    controllerBind = Enum.KeyCode.ButtonR2,
+    settingsOpen = false,
+    waitingForKey = false,
+    waitingForController = false,
+}
+
+local lastBrainrot = false
+local manualOverride = false
+
+local function makeDraggable(frame, handle)
+    handle = handle or frame
+    local dragging = false
+    local dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging then
+                local delta = input.Position - dragStart
+                frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            end
+        end
+    end)
+end
+
+makeDraggable(G.Main, G.Frame)
+makeDraggable(G.Settings, G.Frame_3)
+
+task.spawn(function()
+    local rot = 260
+    while G.SOUNDPINGLAGGER.Parent do
+        rot = (rot + 0.4) % 360
+        G.UIGradient.Rotation = rot
+        G.UIGradient_2.Rotation = rot
+        task.wait(0.03)
+    end
+end)
+
+local function setToggle(btn, knob, on)
+    btn.BackgroundColor3 = on and Color3.fromRGB(160, 32, 240) or Color3.fromRGB(17, 15, 20)
+    TweenService:Create(knob, TweenInfo.new(0.15), {
+        Position = on and UDim2.new(0, 21, 0, 3) or UDim2.new(0, 3, 0, 3)
+    }):Play()
+end
+
+local modeButtons = {
+    LOW  = G.TextButton_3,
+    MED  = G.TextButton_4,
+    HIGH = G.TextButton_5,
+    MEGA = G.TextButton_Mega,
+}
+
+local function stopAllLogics()
+    LowLogic.setLag(false)
+    MedLogic.setLag(false)
+    HighLogic.setLag(false)
+    MegaV2.setLag(false)
+end
+
+local function setMode(mode)
+    if state.active then
+        stopAllLogics()
+    end
+
+    state.mode = mode
+    for m, btn in pairs(modeButtons) do
+        local selected = (m == mode)
+        btn.BackgroundColor3 = selected and Color3.fromRGB(160, 32, 240) or Color3.fromRGB(17, 15, 20)
+        btn.TextColor3 = selected and Color3.fromRGB(248, 244, 246) or Color3.fromRGB(166, 155, 164)
+    end
+
+    G.TextLabel_9.Text = "01 / " .. mode .. " MODE CONTROLS"
+    megaCfgFrame.Visible = (mode == "MEGA")
+
+    -- Sync keybind text with MEGA config when switching to MEGA
+    if mode == "MEGA" then
+        local cfg = MegaV2.getCfg()
+        megaPowerBox.Text = tostring(cfg.power)
+        megaDelayBox.Text = string.format("%.3f", cfg.delay)
+        megaKeyBox.Text = cfg.keybind
+        G.TextButton_16.Text = cfg.keybind
+        local ok, kc = pcall(function() return Enum.KeyCode[cfg.keybind] end)
+        if ok and kc then state.keyBind = kc end
+        state.autoBrainrot = cfg.autoBrainrot
+        setToggle(autoBtn, autoKnob, state.autoBrainrot)
+    end
+
+    if state.active then
+        if mode == "LOW" then LowLogic.setLag(true)
+        elseif mode == "MED" then MedLogic.setLag(true)
+        elseif mode == "HIGH" then HighLogic.setLag(true)
+        elseif mode == "MEGA" then MegaV2.setLag(true)
+        end
+    end
+end
+
+local function setActive(on)
+    state.active = on
+    G.TextLabel_3.Text = on and "ON" or "OFF"
+    G.TextLabel_3.TextColor3 = on and Color3.fromRGB(160, 32, 240) or Color3.fromRGB(166, 155, 164)
+    G.TextLabel_4.Text = on and "ACTIVE" or "ACTIVATE"
+    G.UIStroke_3.Transparency = on and 0 or 0.25
+    G.Frame_2.BackgroundColor3 = on and Color3.fromRGB(0, 255, 120) or Color3.fromRGB(160, 32, 240)
+
+    stopAllLogics()
+    if on then
+        if state.mode == "LOW" then LowLogic.setLag(true)
+        elseif state.mode == "MED" then MedLogic.setLag(true)
+        elseif state.mode == "HIGH" then HighLogic.setLag(true)
+        elseif state.mode == "MEGA" then MegaV2.setLag(true)
+        end
+    end
+end
+
+local function showTab(tab)
+    G.Frame_4.Visible = (tab == "TUNE")
+    G.Frame_13.Visible = (tab == "BINDS")
+    G.Frame_17.Visible = (tab == "STYLE")
+    G.TextButton_7.BackgroundColor3 = (tab == "TUNE") and Color3.fromRGB(90, 10, 120) or Color3.fromRGB(17, 15, 20)
+    G.TextButton_8.BackgroundColor3 = (tab == "BINDS") and Color3.fromRGB(90, 10, 120) or Color3.fromRGB(17, 15, 20)
+    G.TextButton_9.BackgroundColor3 = (tab == "STYLE") and Color3.fromRGB(90, 10, 120) or Color3.fromRGB(17, 15, 20)
+end
+
+local function setBackground(index)
+    state.bgIndex = index
+    local id = bgIds[index]
+    G.ImageLabel.Image = id
+    G.ImageLabel_2.Image = id
+    for i, btn in ipairs(bgButtons) do
+        local stroke = btn:FindFirstChild("SelectStroke")
+        if stroke then
+            stroke.Transparency = (i == index) and 0 or 1
+        end
+    end
+end
+
+local function applyScale(scale)
+    scale = math.clamp(scale, 0.5, 1.5)
+    state.guiScale = scale
+    G.SoundGUIScale.Scale = scale
+    G.SoundGUIScale_2.Scale = scale
+    G.GUISizePercent.Text = math.floor(scale * 100) .. "%"
+end
+
+local function applyTransparency(t)
+    t = math.clamp(t, 0, 0.9)
+    state.guiTrans = t
+    G.Main.GroupTransparency = t
+    G.Settings.GroupTransparency = t
+    G.TextLabel_28.Text = "GUI TRANSPARENCY  " .. math.floor(t * 100) .. "%"
+    G.Frame_21.Size = UDim2.new(t / 0.9, 0, 1, 0)
+end
+
+local function applyBgVis(v)
+    v = math.clamp(v, 0.1, 1)
+    state.bgVis = v
+    G.ImageLabel.ImageTransparency = 1 - v
+    G.ImageLabel_2.ImageTransparency = 1 - v
+    G.TextLabel_27.Text = "BACKGROUND VISIBILITY  " .. math.floor(v * 100) .. "%"
+    G.Frame_19.Size = UDim2.new(v, 0, 1, 0)
+end
+
+-- ===================== AUTO BRAINROT =====================
+RunService.Heartbeat:Connect(function()
+    if not state.autoBrainrot then
+        lastBrainrot = false
+        manualOverride = false
+        return
+    end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    local hasBrainrot = hum.WalkSpeed < 25
+    if hasBrainrot and not lastBrainrot then
+        lastBrainrot = true
+        manualOverride = false
+        if not state.active then
+            setActive(true)
+        end
+    elseif not hasBrainrot and lastBrainrot then
+        lastBrainrot = false
+        manualOverride = false
+        if state.active then
+            setActive(false)
+        end
+    end
+end)
+
+-- ===================== CONNECTIONS =====================
+
+G.TextButton.MouseButton1Click:Connect(function()
+    state.settingsOpen = not state.settingsOpen
+    G.Settings.Visible = state.settingsOpen
+    if state.settingsOpen then
+        G.Settings.Position = UDim2.new(0, G.Main.Position.X.Offset + 210, 0, G.Main.Position.Y.Offset)
+    end
+end)
+
+G.TextButton_6.MouseButton1Click:Connect(function()
+    state.settingsOpen = false
+    G.Settings.Visible = false
+end)
+
+G.TextButton_2.MouseButton1Click:Connect(function()
+    manualOverride = true
+    setActive(not state.active)
+end)
+
+G.TextButton_3.MouseButton1Click:Connect(function() setMode("LOW") end)
+G.TextButton_4.MouseButton1Click:Connect(function() setMode("MED") end)
+G.TextButton_5.MouseButton1Click:Connect(function() setMode("HIGH") end)
+G.TextButton_Mega.MouseButton1Click:Connect(function() setMode("MEGA") end)
+
+G.TextButton_7.MouseButton1Click:Connect(function() showTab("TUNE") end)
+G.TextButton_8.MouseButton1Click:Connect(function() showTab("BINDS") end)
+G.TextButton_9.MouseButton1Click:Connect(function() showTab("STYLE") end)
+
+autoBtn.MouseButton1Click:Connect(function()
+    state.autoBrainrot = not state.autoBrainrot
+    LowLogic.setAuto(state.autoBrainrot)
+    MedLogic.setAuto(state.autoBrainrot)
+    HighLogic.setAuto(state.autoBrainrot)
+    if state.mode == "MEGA" then
+        MegaV2.setAuto(state.autoBrainrot)
+    end
+    lastBrainrot = false
+    manualOverride = false
+    setToggle(autoBtn, autoKnob, state.autoBrainrot)
+end)
+
+fpsBtn.MouseButton1Click:Connect(function()
+    state.fpsBoost = not state.fpsBoost
+    FPSBoost.set(state.fpsBoost)
+    setToggle(fpsBtn, fpsKnob, state.fpsBoost)
+end)
+
+ultraBtn.MouseButton1Click:Connect(function()
+    state.ultraAntiLag = not state.ultraAntiLag
+    UltraAntiLag.toggle()
+    setToggle(ultraBtn, ultraKnob, state.ultraAntiLag)
+end)
+
+-- MEGA V2 input boxes
+megaPowerBox.FocusLost:Connect(function()
+    local v = MegaV2.setPower(megaPowerBox.Text)
+    megaPowerBox.Text = tostring(v)
+end)
+megaDelayBox.FocusLost:Connect(function()
+    local v = MegaV2.setDelay(megaDelayBox.Text)
+    megaDelayBox.Text = string.format("%.3f", v)
+end)
+megaKeyBox.FocusLost:Connect(function()
+    local txt = megaKeyBox.Text:upper()
+    local ok, kc = pcall(function() return Enum.KeyCode[txt] end)
+    if ok and kc then
+        MegaV2.setKeybind(txt)
+        megaKeyBox.Text = txt
+        G.TextButton_16.Text = txt
+        state.keyBind = kc
+    else
+        megaKeyBox.Text = MegaV2.getCfg().keybind
+    end
+end)
+
+for i, btn in ipairs(bgButtons) do
+    btn.MouseButton1Click:Connect(function()
+        setBackground(i)
+    end)
+end
+
+G.TextButton_20.MouseButton1Click:Connect(function()
+    applyScale(state.guiScale - 0.05)
+end)
+G.TextButton_21.MouseButton1Click:Connect(function()
+    applyScale(state.guiScale + 0.05)
+end)
+G.GUISizePercent.FocusLost:Connect(function()
+    local num = tonumber(G.GUISizePercent.Text:gsub("%%", ""))
+    if num then
+        applyScale(num / 100)
+    else
+        G.GUISizePercent.Text = math.floor(state.guiScale * 100) .. "%"
+    end
+end)
+
+G.TextButton_26.MouseButton1Click:Connect(function()
+    applyBgVis(state.bgVis - 0.05)
+end)
+G.TextButton_27.MouseButton1Click:Connect(function()
+    applyBgVis(state.bgVis + 0.05)
+end)
+
+G.TextButton_28.MouseButton1Click:Connect(function()
+    applyTransparency(state.guiTrans - 0.05)
+end)
+G.TextButton_29.MouseButton1Click:Connect(function()
+    applyTransparency(state.guiTrans + 0.05)
+end)
+
+G.TextButton_14.MouseButton1Click:Connect(function()
+    -- Reset mode only
+    if state.mode == "MEGA" then
+        MegaV2.setPower(100000)
+        MegaV2.setDelay(0.125)
+        MegaV2.setKeybind("F")
+        MegaV2.setAuto(true)
+        megaPowerBox.Text = "100000"
+        megaDelayBox.Text = "0.125"
+        megaKeyBox.Text = "F"
+        G.TextButton_16.Text = "F"
+        state.keyBind = Enum.KeyCode.F
+        state.autoBrainrot = true
+        setToggle(autoBtn, autoKnob, true)
+    end
+    setActive(false)
+end)
+
+G.TextButton_15.MouseButton1Click:Connect(function()
+    setMode("LOW")
+    setActive(false)
+    state.autoBrainrot = true
+    state.fpsBoost = false
+    state.ultraAntiLag = false
+    LowLogic.setAuto(true)
+    MedLogic.setAuto(true)
+    HighLogic.setAuto(true)
+    MegaV2.setAuto(true)
+    FPSBoost.set(false)
+    if UltraAntiLag.isActive() then
+        UltraAntiLag.disable()
+    end
+    lastBrainrot = false
+    manualOverride = false
+    setToggle(autoBtn, autoKnob, true)
+    setToggle(fpsBtn, fpsKnob, false)
+    setToggle(ultraBtn, ultraKnob, false)
+    applyScale(1)
+    applyTransparency(0)
+    applyBgVis(0.8)
+    setBackground(4)
+    megaPowerBox.Text = "100000"
+    megaDelayBox.Text = "0.125"
+    megaKeyBox.Text = "F"
+    MegaV2.setPower(100000)
+    MegaV2.setDelay(0.125)
+    MegaV2.setKeybind("F")
+end)
+
+G.TextButton_16.MouseButton1Click:Connect(function()
+    if state.waitingForKey then return end
+    state.waitingForKey = true
+    G.TextButton_16.Text = "..."
+    local conn
+    conn = UserInputService.InputBegan:Connect(function(input, gp)
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode == Enum.KeyCode.Escape then
+                G.TextButton_16.Text = state.keyBind.Name
+            else
+                state.keyBind = input.KeyCode
+                G.TextButton_16.Text = input.KeyCode.Name
+                if state.mode == "MEGA" then
+                    MegaV2.setKeybind(input.KeyCode.Name)
+                    megaKeyBox.Text = input.KeyCode.Name
+                end
+            end
+            state.waitingForKey = false
+            conn:Disconnect()
+        end
+    end)
+end)
+G.TextButton_17.MouseButton1Click:Connect(function()
+    state.keyBind = Enum.KeyCode.Unknown
+    G.TextButton_16.Text = "None"
+    if state.mode == "MEGA" then
+        MegaV2.setKeybind("None")
+        megaKeyBox.Text = "None"
+    end
+end)
+
+G.TextButton_18.MouseButton1Click:Connect(function()
+    if state.waitingForController then return end
+    state.waitingForController = true
+    G.TextButton_18.Text = "..."
+    local conn
+    conn = UserInputService.InputBegan:Connect(function(input, gp)
+        if input.UserInputType == Enum.UserInputType.Gamepad1 then
+            state.controllerBind = input.KeyCode
+            G.TextButton_18.Text = input.KeyCode.Name
+            state.waitingForController = false
+            conn:Disconnect()
+        elseif input.KeyCode == Enum.KeyCode.Escape then
+            G.TextButton_18.Text = state.controllerBind.Name
+            state.waitingForController = false
+            conn:Disconnect()
+        end
+    end)
+end)
+G.TextButton_19.MouseButton1Click:Connect(function()
+    state.controllerBind = Enum.KeyCode.Unknown
+    G.TextButton_18.Text = "None"
+end)
+
+-- Keybind + Controller activate + Left Ctrl hide
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.LeftControl then
+        G.Main.Visible = not G.Main.Visible
+        if not G.Main.Visible then
+            G.Settings.Visible = false
+            state.settingsOpen = false
+        end
+        return
+    end
+    -- Keyboard keybind
+    if state.keyBind and state.keyBind ~= Enum.KeyCode.Unknown and input.KeyCode == state.keyBind then
+        manualOverride = true
+        setActive(not state.active)
+        return
+    end
+    -- Controller bind
+    if state.controllerBind and state.controllerBind ~= Enum.KeyCode.Unknown and input.KeyCode == state.controllerBind then
+        manualOverride = true
+        setActive(not state.active)
+    end
+end)
+
+G.TextButton_38.MouseButton1Click:Connect(function()
+    G.Main.Visible = true
+    G.TextButton_38.Visible = false
+end)
+
+-- Init
+setMode("LOW")
+setActive(false)
+setBackground(4)
+applyBgVis(0.8)
+applyTransparency(0)
+applyScale(1)
+showTab("TUNE")
+
+-- Sync initial keybind from MEGA config if needed
+do
+    local cfg = MegaV2.getCfg()
+    local ok, kc = pcall(function() return Enum.KeyCode[cfg.keybind] end)
+    if ok and kc then
+        state.keyBind = kc
+        G.TextButton_16.Text = cfg.keybind
+    end
+end
+
+-- ===================== DISCORD TAG OVER HEAD =====================
+local DISCORD_TEXT = "discord.gg/8tD7yPjDf"
+local tagBillboard = nil
+
+local function removeDiscordTag()
+    if tagBillboard then
+        pcall(function() tagBillboard:Destroy() end)
+        tagBillboard = nil
+    end
+    local char = LocalPlayer.Character
+    if char then
+        local old = char:FindFirstChild("SpeexDiscordTag")
+        if old then pcall(function() old:Destroy() end) end
+    end
+end
+
+local function createDiscordTag(char)
+    removeDiscordTag()
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "SpeexDiscordTag"
+    bb.Adornee = head
+    bb.Size = UDim2.new(0, 220, 0, 36)
+    bb.StudsOffset = Vector3.new(0, 2.6, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 80
+    bb.Parent = char
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(1, 0, 1, 0)
+    bg.BackgroundColor3 = Color3.fromRGB(20, 12, 30)
+    bg.BackgroundTransparency = 0.25
+    bg.BorderSizePixel = 0
+    bg.Parent = bb
+    Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 8)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(160, 32, 240)
+    stroke.Thickness = 1.2
+    stroke.Transparency = 0.2
+    stroke.Parent = bg
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -8, 1, 0)
+    lbl.Position = UDim2.new(0, 4, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.Text = DISCORD_TEXT
+    lbl.TextColor3 = Color3.fromRGB(200, 160, 255)
+    lbl.TextSize = 13
+    lbl.TextStrokeTransparency = 0.5
+    lbl.Parent = bg
+
+    tagBillboard = bb
+end
+
+local function attachDiscordTag()
+    local char = LocalPlayer.Character
+    if char then
+        task.defer(function()
+            if char.Parent then createDiscordTag(char) end
+        end)
+    end
+end
+
+attachDiscordTag()
+LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(0.4)
+    createDiscordTag(char)
+end)
+
+G.SOUNDPINGLAGGER.Parent = PlayerGui
+
+-- Полная остановка при повторном запуске
+_G.__SoundPingStop = function()
+    stopAllLogics()
+    removeDiscordTag()
+    pcall(function() G.SOUNDPINGLAGGER:Destroy() end)
+end
+
+return G.SOUNDPINGLAGGER
